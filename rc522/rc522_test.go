@@ -1,5 +1,3 @@
-//go:build !tinygo
-
 package rc522
 
 import (
@@ -7,6 +5,22 @@ import (
 	"errors"
 	"testing"
 )
+
+type machinePin struct {
+	onChange func(high bool)
+}
+
+func (p machinePin) High() {
+	if p.onChange != nil {
+		p.onChange(true)
+	}
+}
+
+func (p machinePin) Low() {
+	if p.onChange != nil {
+		p.onChange(false)
+	}
+}
 
 // fakeCard simulates a MIFARE Classic card with a 4, 7 or 10 byte UID.
 type fakeCard struct {
