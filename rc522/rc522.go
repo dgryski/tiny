@@ -186,7 +186,8 @@ func (d *Device) request_or_wakeup(mode byte) (bool, error) {
 
 // communicateWithPICC runs cmd and returns the received bytes and the number
 // of valid bits in the last byte, where 0 means all 8 bits are valid. On
-// ErrCollision the received data is returned as well.
+// ErrCollision the received data is returned as well. The returned slice is
+// only valid until the next call.
 func (d *Device) communicateWithPICC(cmd byte, data []byte, txLastBits byte, rxAlign byte) ([]byte, byte, error) {
 	var irqWait byte
 
@@ -274,7 +275,7 @@ func (d *Device) communicateWithPICC(cmd byte, data []byte, txLastBits byte, rxA
 			return nil, 0, ErrRead
 		}
 
-		backData = make([]byte, n)
+		backData = d.rx[:n]
 		for i := byte(0); i < n; i++ {
 			byteVal, err := d.readRegister(regFIFOData)
 			if err != nil {

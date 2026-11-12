@@ -27,6 +27,7 @@ type Device struct {
 	bus   machineSPI
 	cs    machinePin
 	reset machinePin
+	rx    [fifoSize]byte
 }
 
 func New(bus machineSPI, cs, reset machinePin) *Device {
