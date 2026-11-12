@@ -1,23 +1,64 @@
 package rc522
 
-import (
-	"errors"
-	"time"
-)
+import "time"
 
 const fifoSize = 64
 
-var (
-	ErrNoTag       = errors.New("no tag in range")
-	ErrAuthFailed  = errors.New("authentication failed")
-	ErrWrite       = errors.New("write failed")
-	ErrReadTimeout = errors.New("read failed: timeout")
-	ErrRead        = errors.New("read failed")
-	ErrNoDevice    = errors.New("no response from device")
-	ErrCRC         = errors.New("crc mismatch")
-	ErrNAK         = errors.New("card replied with NAK")
-	ErrCollision   = errors.New("collision detected")
+type errCode int
+
+const (
+	errNoTag errCode = iota + 1
+	errAuthFailed
+	errWrite
+	errReadTimeout
+	errRead
+	errNoDevice
+	errCRC
+	errNAK
+	errCollision
+	errBitCount
+	errBCC
 )
+
+const (
+	ErrNoTag       = errNoTag
+	ErrAuthFailed  = errAuthFailed
+	ErrWrite       = errWrite
+	ErrReadTimeout = errReadTimeout
+	ErrRead        = errRead
+	ErrNoDevice    = errNoDevice
+	ErrCRC         = errCRC
+	ErrNAK         = errNAK
+	ErrCollision   = errCollision
+)
+
+func (e errCode) Error() string {
+	switch e {
+	case errNoTag:
+		return "rc522: no tag in range"
+	case errAuthFailed:
+		return "rc522: authentication failed"
+	case errWrite:
+		return "rc522: write failed"
+	case errReadTimeout:
+		return "rc522: read failed: timeout"
+	case errRead:
+		return "rc522: read failed"
+	case errNoDevice:
+		return "rc522: no response from device"
+	case errCRC:
+		return "rc522: crc mismatch"
+	case errNAK:
+		return "rc522: card replied with NAK"
+	case errCollision:
+		return "rc522: collision detected"
+	case errBitCount:
+		return "rc522: wrong number of bits read"
+	case errBCC:
+		return "rc522: bcc mismatch"
+	}
+	return "rc522: unknown error"
+}
 
 func (d *Device) Init() error {
 	d.initPins()
@@ -168,18 +209,18 @@ func (d *Device) request_or_wakeup(mode byte) (bool, error) {
 
 	// REQA and WUPA are short frames of 7 bits.
 	back, lastBits, err := d.communicateWithPICC(pcdTransceive, []byte{mode}, 7, 0)
-	if errors.Is(err, ErrReadTimeout) {
+	if err == ErrReadTimeout {
 		return false, nil
 	}
 	// Several cards answered, so at least one is present.
-	if errors.Is(err, ErrCollision) {
+	if err == ErrCollision {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
 	if len(back) != 2 || lastBits != 0 {
-		return false, errors.New("wrong number of bits read")
+		return false, errBitCount
 	}
 	return true, nil
 }
@@ -373,7 +414,7 @@ func (d *Device) anticollision(cascadeLevel byte) ([]byte, error) {
 		buf[1] = byte(2+whole)<<4 | txLastBits
 
 		back, lastBits, err := d.communicateWithPICC(pcdTransceive, buf[:sendLen], txLastBits, txLastBits)
-		if err != nil && !errors.Is(err, ErrCollision) {
+		if err != nil && err != ErrCollision {
 			return nil, err
 		}
 		collision := err != nil
@@ -396,7 +437,7 @@ func (d *Device) anticollision(cascadeLevel byte) ([]byte, error) {
 				return nil, ErrRead
 			}
 			if buf[2]^buf[3]^buf[4]^buf[5] != buf[6] {
-				return nil, errors.New("bcc mismatch")
+				return nil, errBCC
 			}
 			return append([]byte{}, buf[2:]...), nil
 		}
@@ -625,7 +666,7 @@ func (d *Device) HaltA() error {
 	buf[3] = msb
 
 	_, _, err = d.communicateWithPICC(pcdTransceive, buf, 0, 0)
-	if errors.Is(err, ErrReadTimeout) {
+	if err == ErrReadTimeout {
 		return nil
 	}
 	if err == nil {

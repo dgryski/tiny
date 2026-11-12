@@ -2,7 +2,6 @@ package rc522
 
 import (
 	"bytes"
-	"errors"
 	"testing"
 )
 
@@ -291,7 +290,7 @@ func TestNoCard(t *testing.T) {
 	if ok, err := d.Request(); ok || err != nil {
 		t.Errorf("Request() = %v, %v, want false, nil", ok, err)
 	}
-	if _, err := d.ReadUID(); !errors.Is(err, ErrReadTimeout) {
+	if _, err := d.ReadUID(); err != ErrReadTimeout {
 		t.Errorf("ReadUID() error = %v, want %v", err, ErrReadTimeout)
 	}
 }
