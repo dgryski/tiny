@@ -74,6 +74,7 @@ type Detector struct {
 	state  state
 	raw    bool
 	down   bool
+	synced bool // last holds a real UpdateAt time
 }
 
 // New returns a Detector. The pin must already be configured as an input.
@@ -99,6 +100,10 @@ func (d *Detector) Update(elapsed uint32) Event {
 // UpdateAt is like Update but takes a millisecond clock that may wrap.
 // Use either Update or UpdateAt on a Detector, not both.
 func (d *Detector) UpdateAt(now uint32) Event {
+	if !d.synced {
+		d.synced = true
+		d.last = now
+	}
 	elapsed := now - d.last
 	d.last = now
 	return d.Update(elapsed)
