@@ -109,6 +109,44 @@ func (d *Detector) UpdateAt(now uint32) Event {
 	return d.Update(elapsed)
 }
 
+// Wait reports the milliseconds until the next timeout or queued event.
+// When ok is false, nothing can happen until the pin changes level.
+func (d *Detector) Wait() (ms uint32, ok bool) {
+	if d.queue != 0 {
+		return 0, true
+	}
+	if d.raw != d.down {
+		ms, ok = rem(d.cfg.Debounce, d.stable), true
+	}
+	var t uint32
+	var tok bool
+	switch d.state {
+	case statePressed, stateDoublePressed:
+		if d.cfg.LongPress > 0 {
+			t, tok = rem(d.cfg.LongPress, d.timer), true
+		}
+	case stateWaitSecondPress:
+		if !d.raw {
+			t, tok = rem(d.cfg.DoublePress, d.timer), true
+		}
+	case stateLongPressed:
+		if d.cfg.Repeat > 0 {
+			t, tok = rem(d.cfg.Repeat, d.timer), true
+		}
+	}
+	if tok && (!ok || t < ms) {
+		return t, true
+	}
+	return ms, ok
+}
+
+func rem(limit, cur uint32) uint32 {
+	if cur >= limit {
+		return 0
+	}
+	return limit - cur
+}
+
 func satAdd(a, b uint32) uint32 {
 	if s := a + b; s >= a {
 		return s

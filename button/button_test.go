@@ -15,10 +15,16 @@ func run(d *Detector, segs []seg) []Event {
 	var evs []Event
 	for _, s := range segs {
 		for i := 0; i < s.ms; i++ {
-			if e := d.update(1, s.raw); e != EventNone {
-				evs = append(evs, e)
-			}
+			evs = collect(evs, d.update(1, s.raw))
 		}
+	}
+	return evs
+}
+
+// collect appends e to evs unless it is EventNone.
+func collect(evs []Event, e Event) []Event {
+	if e != EventNone {
+		evs = append(evs, e)
 	}
 	return evs
 }
@@ -64,14 +70,47 @@ func TestEvents(t *testing.T) {
 		{"no long double", noLong, []seg{{true, 100}, {false, 100}, {true, 1000}, {false, 500}}, []Event{EventDoublePress}},
 		{"no long edges", noLongEdges, []seg{{true, 100}, {false, 100}, {true, 100}, {false, 500}}, []Event{EventDown, EventUp, EventDown, EventDoublePress, EventUp}},
 		{"no long repeat", noLongRepeat, []seg{{true, 100}, {false, 100}, {true, 1000}, {false, 500}}, []Event{EventDoublePress}},
+		{"repeat during release debounce", repeat, []seg{{true, 1005}, {false, 500}}, []Event{EventLongPress, EventRepeat, EventRepeat, EventRepeat}},
 	}
 	for _, tt := range tests {
 		d := New(&fakePin{high: tt.cfg.ActiveLow}, tt.cfg)
 		got := run(&d, tt.segs)
 		if !slices.Equal(got, tt.want) {
-			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+			t.Errorf("%s (poll): got %v, want %v", tt.name, got, tt.want)
+		}
+
+		pin := &fakePin{high: tt.cfg.ActiveLow}
+		di := New(pin, tt.cfg)
+		got = runInterrupt(pin, &di, tt.segs)
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s (interrupt): got %v, want %v", tt.name, got, tt.want)
 		}
 	}
+}
+
+// runInterrupt drives d only on pin edges and Wait deadlines.
+func runInterrupt(pin *fakePin, d *Detector, segs []seg) []Event {
+	var evs []Event
+	now := uint32(0xffffff00)
+	d.UpdateAt(now)
+	for _, s := range segs {
+		high := s.raw != d.cfg.ActiveLow
+		end := now + uint32(s.ms)
+		if high != pin.high {
+			pin.high = high
+			evs = collect(evs, d.UpdateAt(now))
+		}
+		for {
+			ms, ok := d.Wait()
+			if !ok || ms > end-now {
+				break
+			}
+			now += ms
+			evs = collect(evs, d.UpdateAt(now))
+		}
+		now = end
+	}
+	return evs
 }
 
 type fakePin struct{ high bool }
@@ -126,9 +165,7 @@ func TestSaturate(t *testing.T) {
 	pin.high = false
 	var evs []Event
 	for _, dt := range []uint32{1, 30, 0xffffffff, 0xffffffff, 50, 100} {
-		if e := d.Update(dt); e != EventNone {
-			evs = append(evs, e)
-		}
+		evs = collect(evs, d.Update(dt))
 	}
 	want := []Event{EventLongPress, EventRepeat, EventRepeat}
 	if !slices.Equal(evs, want) {
@@ -146,11 +183,35 @@ func TestUpdateAt(t *testing.T) {
 	var evs []Event
 	for i := 0; i < 1000; i++ {
 		now += 2
-		if e := d.UpdateAt(now); e != EventNone {
-			evs = append(evs, e)
-		}
+		evs = collect(evs, d.UpdateAt(now))
 	}
 	if want := []Event{EventLongPress}; !slices.Equal(evs, want) {
 		t.Errorf("got %v, want %v", evs, want)
+	}
+}
+
+func TestWaitIdleWhileHeld(t *testing.T) {
+	pin := &fakePin{high: true}
+	d := New(pin, DefaultConfig())
+	if _, ok := d.Wait(); ok {
+		t.Fatal("active while idle")
+	}
+
+	pin.high = false
+	d.UpdateAt(100)
+	if ms, ok := d.Wait(); !ok || ms != 25 {
+		t.Fatalf("debounce wait = (%d, %v), want (25, true)", ms, ok)
+	}
+
+	d.UpdateAt(125)
+	if ms, ok := d.Wait(); !ok || ms != 700 {
+		t.Fatalf("long press wait = (%d, %v), want (700, true)", ms, ok)
+	}
+
+	if e := d.UpdateAt(825); e != EventLongPress {
+		t.Fatalf("got %v, want EventLongPress", e)
+	}
+	if _, ok := d.Wait(); ok {
+		t.Fatal("active while held after LongPress with Repeat=0")
 	}
 }
