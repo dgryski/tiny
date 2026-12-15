@@ -13,7 +13,9 @@ func buttonHandler(pin machine.Pin) {
 		Mode: machine.PinInputPullup,
 	})
 
-	btn := button.New(btnPin, button.DefaultConfig())
+	cfg := button.DefaultConfig()
+	cfg.Repeat = 500
+	btn := button.New(btnPin, cfg)
 
 	for {
 
