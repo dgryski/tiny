@@ -1,0 +1,18 @@
+# TinyGo UNO R4 WiFi boot configuration
+device_name = uno-r4-wifi-01
+firmware_channel = stable
+ntp_server = 0.pool.ntp.org
+ntp_interval_sec = 3600
+mqtt_broker = mqtt.local:1883
+mqtt_topic_prefix = sensors/uno-r4-01
+sample_interval_ms = 5000
+led_matrix_brightness = 80
+log_level = info
+watchdog_timeout_sec = 30
+retry_backoff_ms = 500
+sensor_calibration_temp_offset = -0.25
+sensor_calibration_humidity_offset = 1.50
+timezone = America/Denver
+description = Multi-block dummy configuration file exceeding 512 bytes so the TFTP transfer exercises multiple 512-byte DATA blocks, ACKs, and a final short packet across the WiFi bridge UART link.
+extra_padding_line_1 = 0123456789abcdef0123456789abcdef0123456789abcdef
+extra_padding_line_2 = fedcba9876543210fedcba9876543210fedcba9876543210
