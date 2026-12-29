@@ -624,7 +624,8 @@ func appendQuoted(dst []byte, c byte) []byte {
 // exchange sends a packet and waits for its ACK. A NAK for the next sequence counts as an ACK.
 func (e *Engine) exchange(sd io.ReadWriter, typ byte, data []byte) (packet, error) {
 	seq := e.seq
-	for try := 0; try <= e.retries(); try++ {
+	maxTries := e.retries()
+	for try := 0; try <= maxTries; try++ {
 		if e.canceled() {
 			if e.pending {
 				e.awaitReply(sd, seq)
@@ -641,7 +642,7 @@ func (e *Engine) exchange(sd io.ReadWriter, typ byte, data []byte) (packet, erro
 			deadline = time.Now().Add(t)
 		}
 	wait:
-		for {
+		for ignored := 0; ignored <= maxTries; {
 			if e.canceled() {
 				e.awaitReply(sd, seq)
 				return packet{}, ErrCanceled
@@ -670,6 +671,8 @@ func (e *Engine) exchange(sd io.ReadWriter, typ byte, data []byte) (packet, erro
 				return p, nil
 			case p.Type == typeNAK && p.Seq == seq:
 				break wait
+			default:
+				ignored++
 			}
 		}
 	}

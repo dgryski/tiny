@@ -66,6 +66,15 @@ func TestSendTimesOutOnStaleACKs(t *testing.T) {
 	}
 }
 
+func TestSendGivesUpOnStaleACKsWithoutTimeout(t *testing.T) {
+	e := kermit.NewEngine(nil, nil)
+	line := &repeat{in: packetBytes(t, 5, 'Y')}
+	err := finishes(t, func() error { return e.Send(line, "f", []byte("x")) })
+	if !errors.Is(err, kermit.ErrTimeout) {
+		t.Fatalf("got %v, want ErrTimeout", err)
+	}
+}
+
 func TestReceiveGivesUpOnRepeatedPacket(t *testing.T) {
 	// The Send-Init is accepted once, then every copy is a duplicate.
 	e := kermit.NewEngine(nil, nil)
