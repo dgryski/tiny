@@ -99,6 +99,19 @@ func TestDecodeErrors(t *testing.T) {
 	}
 }
 
+func TestDecodeMalformedDoesNotConsumeNextMark(t *testing.T) {
+	// A 4 byte truncated frame before a valid packet must not swallow the next MARK.
+	in := append([]byte{kermit.Mark, '\r', '\n', '\r'}, frame(t, 0, 'S', "")...)
+	buf := bytes.NewBuffer(in)
+	if _, err := kermit.DecodePacket(buf); !errors.Is(err, kermit.ErrMalformed) {
+		t.Fatalf("first decode = %v, want ErrMalformed", err)
+	}
+	p, err := kermit.DecodePacket(buf)
+	if err != nil || p.Type != 'S' || p.Seq != 0 {
+		t.Fatalf("second decode = (%+v, %v), want S seq 0", p, err)
+	}
+}
+
 func TestEncodeTooLong(t *testing.T) {
 	err := kermit.EncodePacket(&mockSerial{out: &bytes.Buffer{}}, &kermit.Packet{Type: 'D', Data: make([]byte, kermit.MaxData+1)})
 	if !errors.Is(err, kermit.ErrTooLong) {

@@ -27,7 +27,7 @@ const (
 	typeError      = 'E'
 )
 
-type stateID int
+type stateID uint8
 
 const (
 	stateIdle stateID = iota
@@ -86,7 +86,7 @@ type Engine struct {
 type rxBuf struct {
 	one  [1]byte
 	hdr  [3]byte
-	data [maxDataLen]byte
+	data [maxDataLen + 1]byte
 }
 
 const maxPad = 16
@@ -95,9 +95,9 @@ const txSize = maxPad + maxDataLen + 5 + 1
 
 // peerParams are the Send-Init fields that govern what we send.
 type peerParams struct {
-	maxl    int           // largest LEN the peer will accept
 	timeout time.Duration // how long to wait for the peer's packets, 0 if unset
-	npad    int           // padding characters before each packet
+	maxl    uint8         // largest LEN the peer will accept
+	npad    uint8         // padding characters before each packet
 	padc    byte          // padding character
 	eol     byte          // packet terminator
 	qctl    byte          // prefix the peer uses for control characters
@@ -117,7 +117,7 @@ func (pp *peerParams) parse(d []byte) {
 		return 0, false
 	}
 	if c, ok := field(0); ok {
-		if m := int(c - charOffset); m >= 10 && m <= maxDataLen+3 {
+		if m := c - charOffset; m >= 10 && m <= maxDataLen+3 {
 			pp.maxl = m
 		}
 	}
@@ -125,7 +125,7 @@ func (pp *peerParams) parse(d []byte) {
 		pp.timeout = time.Duration(c-charOffset) * time.Second
 	}
 	if c, ok := field(2); ok {
-		pp.npad = min(int(c-charOffset), maxPad)
+		pp.npad = min(c-charOffset, maxPad)
 	}
 	// PADC and EOL must be control characters other than the packet start.
 	if c, ok := field(3); ok && c != ' ' {
@@ -194,7 +194,7 @@ func NewEngine(onHeader func(string) error, onData func([]byte) error) *Engine {
 	}
 }
 
-type errCode int
+type errCode uint8
 
 const (
 	errChecksum errCode = iota + 1
@@ -290,7 +290,7 @@ func unquoteWith(b []byte, q byte) []byte {
 func printable(b byte) bool { return b >= charOffset && b < 127 }
 
 func (e *Engine) encode(sd io.ReadWriter, seq uint8, typ byte, data []byte) error {
-	return encodePacket(sd, e.tx[:], seq, typ, data, e.peer.npad, e.peer.padc, e.peer.eol)
+	return encodePacket(sd, e.tx[:], seq, typ, data, int(e.peer.npad), e.peer.padc, e.peer.eol)
 }
 
 // encodePacket builds the frame in buf, which holds txSize bytes.
@@ -391,23 +391,17 @@ func decodeUntil(sd io.ReadWriter, deadline time.Time, rx *rxBuf, cancel func() 
 	}
 	dataLen := rawLen - 3
 
-	p := packet{
-		Len:  rawLen,
-		Seq:  h[1] - charOffset,
-		Type: h[2],
-		Data: rx.data[:dataLen],
-	}
-
-	if dataLen > 0 {
-		if err := readFull(sd, p.Data, deadline, cancel); err != nil {
-			return packet{}, err
-		}
-	}
-
-	if err := readFull(sd, rx.one[:], deadline, cancel); err != nil {
+	if err := readFull(sd, rx.data[:int(dataLen)+1], deadline, cancel); err != nil {
 		return packet{}, err
 	}
-	p.Check = rx.one[0]
+
+	p := packet{
+		Len:   rawLen,
+		Seq:   h[1] - charOffset,
+		Type:  h[2],
+		Data:  rx.data[:dataLen],
+		Check: rx.data[dataLen],
+	}
 
 	if p.Check != checksum(h[0], h[1], h[2], p.Data) {
 		return packet{}, errChecksum
@@ -719,7 +713,7 @@ func (e *Engine) send(rw io.ReadWriter, name string, data []byte) error {
 	}
 	e.started = true
 	e.peer.parse(ack.Data)
-	maxData := e.peer.maxl - 3
+	maxData := int(e.peer.maxl) - 3
 
 	fname := e.data[:0]
 	for i := 0; i < len(name); i++ {
