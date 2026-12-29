@@ -18,11 +18,16 @@ func TestOddNamesLoopback(t *testing.T) {
 		_ = b.SetDeadline(time.Now().Add(5 * time.Second))
 
 		var got string
-		recv := kermit.NewEngine(func(f string) error { got = f; return nil }, nil)
+		recv := kermit.New(b)
+		if err := recv.Configure(kermit.Config{
+			OnHeader: func(f []byte) error { got = string(f); return nil },
+		}); err != nil {
+			t.Fatal(err)
+		}
 		done := make(chan error, 1)
-		go func() { done <- recv.ProcessStream(b) }()
+		go func() { done <- recv.ProcessStream() }()
 
-		if err := kermit.NewEngine(nil, nil).Send(a, name, []byte("x")); err != nil {
+		if err := kermit.New(a).Send(name, []byte("x")); err != nil {
 			t.Fatalf("%q: Send: %v", name, err)
 		}
 		if err := <-done; err != nil {
@@ -42,7 +47,7 @@ func TestNameTooLongForPacket(t *testing.T) {
 	var in bytes.Buffer
 	in.Write(frame(t, 0, 'Y', ""))
 	m := &mockSerial{in: &in, out: &bytes.Buffer{}}
-	if err := kermit.NewEngine(nil, nil).Send(m, name, nil); !errors.Is(err, kermit.ErrTooLong) {
+	if err := kermit.New(m).Send(name, nil); !errors.Is(err, kermit.ErrTooLong) {
 		t.Fatalf("got %v, want ErrTooLong", err)
 	}
 }
@@ -57,15 +62,18 @@ func TestSendReceiveLoopback(t *testing.T) {
 
 	var name string
 	var got bytes.Buffer
-	recv := kermit.NewEngine(
-		func(f string) error { name = f; return nil },
-		func(p []byte) error { got.Write(p); return nil },
-	)
+	recv := kermit.New(b)
+	if err := recv.Configure(kermit.Config{
+		OnHeader: func(f []byte) error { name = string(f); return nil },
+		OnData:   func(p []byte) error { got.Write(p); return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
-	go func() { done <- recv.ProcessStream(b) }()
+	go func() { done <- recv.ProcessStream() }()
 
-	send := kermit.NewEngine(nil, nil)
-	if err := send.Send(a, "data.bin", content); err != nil {
+	send := kermit.New(a)
+	if err := send.Send("data.bin", content); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
@@ -85,11 +93,16 @@ func TestSendReceiveGzip(t *testing.T) {
 	_ = b.SetDeadline(time.Now().Add(5 * time.Second))
 
 	var got bytes.Buffer
-	recv := kermit.NewEngine(nil, func(p []byte) error { got.Write(p); return nil })
+	recv := kermit.New(b)
+	if err := recv.Configure(kermit.Config{
+		OnData: func(p []byte) error { got.Write(p); return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
-	go func() { done <- recv.ProcessStream(b) }()
+	go func() { done <- recv.ProcessStream() }()
 
-	if err := kermit.NewEngine(nil, nil).Send(a, "data.gz", content); err != nil {
+	if err := kermit.New(a).Send("data.gz", content); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
@@ -108,16 +121,17 @@ func TestSendRemoteError(t *testing.T) {
 	_ = a.SetDeadline(time.Now().Add(5 * time.Second))
 	_ = b.SetDeadline(time.Now().Add(5 * time.Second))
 
-	recv := kermit.NewEngine(
-		func(string) error { return errors.New("no space") },
-		nil,
-	)
-	go recv.ProcessStream(b)
+	recv := kermit.New(b)
+	if err := recv.Configure(kermit.Config{
+		OnHeader: func([]byte) error { return errors.New("no space") },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	go recv.ProcessStream()
 
-	send := kermit.NewEngine(nil, nil)
-	err := send.Send(a, "x", []byte("hi"))
-	var re *kermit.RemoteError
-	if !errors.As(err, &re) {
+	send := kermit.New(a)
+	err := send.Send("x", []byte("hi"))
+	if _, ok := errors.AsType[*kermit.RemoteError](err); !ok {
 		t.Fatalf("want RemoteError, got %v", err)
 	}
 }

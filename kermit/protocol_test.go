@@ -131,11 +131,14 @@ func TestEngineTransfer(t *testing.T) {
 	m := &mockSerial{in: &in, out: &bytes.Buffer{}}
 	var name string
 	var got []byte
-	e := kermit.NewEngine(
-		func(f string) error { name = f; return nil },
-		func(b []byte) error { got = append(got, b...); return nil },
-	)
-	if err := e.ProcessStream(m); err != nil {
+	e := kermit.New(m)
+	if err := e.Configure(kermit.Config{
+		OnHeader: func(f []byte) error { name = string(f); return nil },
+		OnData:   func(b []byte) error { got = append(got, b...); return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ProcessStream(); err != nil {
 		t.Fatal(err)
 	}
 	if name != "a.txt" || string(got) != "hello world" {
@@ -144,7 +147,7 @@ func TestEngineTransfer(t *testing.T) {
 	if e.State() != kermit.StateComplete {
 		t.Fatalf("state %v", e.State())
 	}
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		p, err := kermit.DecodePacket(m.out)
 		if err != nil || p.Type != 'Y' || int(p.Seq) != i {
 			t.Fatalf("reply %d: %+v %v", i, p, err)
@@ -154,8 +157,8 @@ func TestEngineTransfer(t *testing.T) {
 
 func TestEngineEOFReturns(t *testing.T) {
 	m := &mockSerial{in: &bytes.Buffer{}, out: &bytes.Buffer{}}
-	e := kermit.NewEngine(nil, nil)
-	if err := e.ProcessStream(m); err == nil {
+	e := kermit.New(m)
+	if err := e.ProcessStream(); err == nil {
 		t.Fatal("expected error on EOF")
 	}
 	if m.out.Len() != 0 {
@@ -169,8 +172,8 @@ func TestEngineNAKsBadChecksum(t *testing.T) {
 	var in bytes.Buffer
 	in.Write(bad)
 	m := &mockSerial{in: &in, out: &bytes.Buffer{}}
-	e := kermit.NewEngine(nil, nil)
-	_ = e.ProcessStream(m)
+	e := kermit.New(m)
+	_ = e.ProcessStream()
 	p, err := kermit.DecodePacket(m.out)
 	if err != nil || p.Type != 'N' {
 		t.Fatalf("p=%+v err=%v", p, err)
@@ -236,13 +239,17 @@ func packets(b []byte) []*kermit.Packet {
 	}
 }
 
-func receive(t *testing.T, e *kermit.Engine, input ...[]byte) (out []byte, err error) {
+func receive(t *testing.T, cfg kermit.Config, input ...[]byte) (out []byte, err error) {
 	t.Helper()
 	m := &mockSerial{in: &bytes.Buffer{}, out: &bytes.Buffer{}}
 	for _, in := range input {
 		m.in.Write(in)
 	}
-	err = e.ProcessStream(m)
+	e := kermit.New(m)
+	if err := e.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	err = e.ProcessStream()
 	return m.out.Bytes(), err
 }
 
@@ -250,11 +257,10 @@ func TestReceiverUsesSenderPrefix(t *testing.T) {
 	// the sender announces '^' as its control prefix
 	var name string
 	var got []byte
-	e := kermit.NewEngine(
-		func(n string) error { name = n; return nil },
-		func(p []byte) error { got = append(got, p...); return nil },
-	)
-	_, err := receive(t, e,
+	_, err := receive(t, kermit.Config{
+		OnHeader: func(n []byte) error { name = string(n); return nil },
+		OnData:   func(p []byte) error { got = append(got, p...); return nil },
+	},
 		frame(t, 0, 'S', sinit(94, 0, 0, 0, 13, '^')),
 		frame(t, 1, 'F', "a^^b#c"),
 		frame(t, 2, 'D', "x^Jy^^z#w^A"),
@@ -274,8 +280,7 @@ func TestReceiverUsesSenderPrefix(t *testing.T) {
 
 func TestReceiverPadsAndTerminates(t *testing.T) {
 	// the sender wants 2 NULs before and a linefeed after every packet it gets
-	e := kermit.NewEngine(nil, nil)
-	out, _ := receive(t, e, frame(t, 0, 'S', sinit(94, 0, 2, 0, 10, '#')))
+	out, _ := receive(t, kermit.Config{}, frame(t, 0, 'S', sinit(94, 0, 2, 0, 10, '#')))
 	if len(out) < 17 || !bytes.Equal(out[:3], []byte{0, 0, kermit.Mark}) || out[16] != '\n' {
 		t.Fatalf("ACK to Send-Init was %q", out)
 	}
@@ -286,8 +291,7 @@ func TestReceiverPadsAndTerminates(t *testing.T) {
 
 func TestDefaultTerminatorIsCR(t *testing.T) {
 	// No parameters, so no padding and a carriage return.
-	e := kermit.NewEngine(nil, nil)
-	out, _ := receive(t, e, frame(t, 0, 'S', ""))
+	out, _ := receive(t, kermit.Config{}, frame(t, 0, 'S', ""))
 	if out[0] != kermit.Mark {
 		t.Fatalf("padding sent: %q", out)
 	}
@@ -307,14 +311,13 @@ func initData(t *testing.T, out []byte) []byte {
 }
 
 func TestSendInitAckCarriesParameters(t *testing.T) {
-	e := kermit.NewEngine(nil, nil)
-	out, _ := receive(t, e, frame(t, 0, 'S', ""), frame(t, 0, 'S', ""))
+	out, _ := receive(t, kermit.Config{}, frame(t, 0, 'S', ""), frame(t, 0, 'S', ""))
 	ps := packets(out)
 	if len(ps) < 2 {
 		t.Fatalf("got %d packets", len(ps))
 	}
 	// a repeated Send-Init is answered with the parameters again
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if ps[i].Type != 'Y' || len(ps[i].Data) != 9 {
 			t.Errorf("ACK %d = %+v", i, ps[i])
 		}
@@ -326,7 +329,7 @@ func TestSenderHonorsPeerParameters(t *testing.T) {
 	// and packets no longer than 40
 	dev := &ackDevice{params: sinit(40, 0, 3, 0, 10, '#')}
 	content := bytes.Repeat([]byte("0123456789"), 30)
-	if err := kermit.NewEngine(nil, nil).Send(dev, "f", content); err != nil {
+	if err := kermit.New(dev).Send("f", content); err != nil {
 		t.Fatal(err)
 	}
 	wrote := dev.wrote.Bytes()
@@ -364,8 +367,7 @@ func TestErrorPacketIsNotEchoed(t *testing.T) {
 		{"before the transfer", [][]byte{frame(t, 0, 'E', "no")}, 0},
 		{"during the transfer", [][]byte{frame(t, 0, 'S', ""), frame(t, 1, 'E', "no")}, 1},
 	} {
-		e := kermit.NewEngine(nil, nil)
-		out, err := receive(t, e, tc.input...)
+		out, err := receive(t, kermit.Config{}, tc.input...)
 		var re *kermit.RemoteError
 		if !errors.As(err, &re) || string(re.Msg) != "no" {
 			t.Errorf("%s: err = %v", tc.name, err)
@@ -385,10 +387,14 @@ func TestSenderReportsFatalError(t *testing.T) {
 	// the peer ACKs the Send-Init and then goes silent
 	dev := &idleDev{}
 	dev.in.Write(frame(t, 0, 'Y', ""))
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = 5 * time.Millisecond
-	e.MaxRetries = 1
-	err := e.Send(dev, "f", []byte("x"))
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{
+		Timeout:    5 * time.Millisecond,
+		MaxRetries: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := e.Send("f", []byte("x"))
 	if !errors.Is(err, kermit.ErrTimeout) {
 		t.Fatalf("err = %v", err)
 	}
@@ -406,11 +412,13 @@ func TestReceiverUsesPeerTimeout(t *testing.T) {
 	dev := &idleDev{}
 	dev.in.Write(frame(t, 0, 'S', sinit(94, 1, 0, 0, 13, '#')))
 	dev.in.Write(frame(t, 1, 'F', "f"))
-	e := kermit.NewEngine(nil, nil)
-	e.MaxRetries = 1
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{MaxRetries: 1}); err != nil {
+		t.Fatal(err)
+	}
 
 	start := time.Now()
-	err := e.ProcessStream(dev)
+	err := e.ProcessStream()
 	if !errors.Is(err, kermit.ErrTimeout) {
 		t.Fatalf("err = %v", err)
 	}
@@ -433,12 +441,16 @@ func TestReceiverUsesPeerTimeout(t *testing.T) {
 func TestCallerTimeoutBeatsPeerTimeout(t *testing.T) {
 	dev := &idleDev{}
 	dev.in.Write(frame(t, 0, 'S', sinit(94, 60, 0, 0, 13, '#')))
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = 20 * time.Millisecond
-	e.MaxRetries = 1
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{
+		Timeout:    20 * time.Millisecond,
+		MaxRetries: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	start := time.Now()
-	err := e.ProcessStream(dev)
+	err := e.ProcessStream()
 	if !errors.Is(err, kermit.ErrTimeout) || time.Since(start) > 2*time.Second {
 		t.Fatalf("err = %v after %v", err, time.Since(start))
 	}
@@ -456,7 +468,7 @@ func TestInvalidPadAndTerminatorAreIgnored(t *testing.T) {
 		{"pad is printable", sinit(94, 0, 3, 'A', 13, '#'), 3},
 	}
 	for _, tc := range tests {
-		out, _ := receive(t, kermit.NewEngine(nil, nil), frame(t, 0, 'S', tc.data))
+		out, _ := receive(t, kermit.Config{}, frame(t, 0, 'S', tc.data))
 		if len(out) <= tc.pad || bytes.Count(out, []byte{kermit.Mark}) != 1 {
 			t.Errorf("%s: output %q has a stray packet start", tc.name, out)
 			continue
@@ -497,18 +509,22 @@ func TestCancelBeforeStart(t *testing.T) {
 
 	t.Run("send", func(t *testing.T) {
 		dev := &idleDev{}
-		e := kermit.NewEngine(nil, nil)
-		e.Cancel = always
-		err := e.Send(dev, "f", []byte("x"))
+		e := kermit.New(dev)
+		if err := e.Configure(kermit.Config{Cancel: always}); err != nil {
+			t.Fatal(err)
+		}
+		err := e.Send("f", []byte("x"))
 		if !errors.Is(err, kermit.ErrCanceled) || dev.out.Len() != 0 {
 			t.Fatalf("err = %v, wrote %q", err, dev.out.Bytes())
 		}
 	})
 	t.Run("receive", func(t *testing.T) {
 		dev := &idleDev{}
-		e := kermit.NewEngine(nil, nil)
-		e.Cancel = always
-		err := e.ProcessStream(dev)
+		e := kermit.New(dev)
+		if err := e.Configure(kermit.Config{Cancel: always}); err != nil {
+			t.Fatal(err)
+		}
+		err := e.ProcessStream()
 		if !errors.Is(err, kermit.ErrCanceled) || dev.out.Len() != 0 {
 			t.Fatalf("err = %v, wrote %q", err, dev.out.Bytes())
 		}
@@ -517,10 +533,14 @@ func TestCancelBeforeStart(t *testing.T) {
 
 func TestSendCancelMidTransfer(t *testing.T) {
 	dev := &ackDevice{}
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = func() bool { return len(packets(dev.wrote.Bytes())) >= 5 }
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{
+		Cancel: func() bool { return len(packets(dev.wrote.Bytes())) >= 5 },
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	err := e.Send(dev, "f", bytes.Repeat([]byte("abcdefgh"), 200))
+	err := e.Send("f", bytes.Repeat([]byte("abcdefgh"), 200))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -544,14 +564,14 @@ func TestSendCancelMidTransfer(t *testing.T) {
 
 func TestReceiveCancelMidTransfer(t *testing.T) {
 	input := [][]byte{frame(t, 0, 'S', ""), frame(t, 1, 'F', "f")}
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		input = append(input, frame(t, uint8(2+i), 'D', "hello"))
 	}
 	calls := 0
-	e := kermit.NewEngine(nil, func([]byte) error { calls++; return nil })
-	e.Cancel = func() bool { return calls >= 3 }
-
-	out, err := receive(t, e, input...)
+	out, err := receive(t, kermit.Config{
+		OnData: func([]byte) error { calls++; return nil },
+		Cancel: func() bool { return calls >= 3 },
+	}, input...)
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -572,11 +592,13 @@ func TestCancelWhileReceiverIsIdle(t *testing.T) {
 	// no timeout is set, so only the cancel can end this
 	dev := &idleDev{}
 	dev.in.Write(frame(t, 0, 'S', ""))
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = flagAfter(50 * time.Millisecond).Load
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{Cancel: flagAfter(50 * time.Millisecond).Load}); err != nil {
+		t.Fatal(err)
+	}
 
 	start := time.Now()
-	err := e.ProcessStream(dev)
+	err := e.ProcessStream()
 	if !errors.Is(err, kermit.ErrCanceled) || time.Since(start) > 2*time.Second {
 		t.Fatalf("err = %v after %v", err, time.Since(start))
 	}
@@ -585,10 +607,12 @@ func TestCancelWhileReceiverIsIdle(t *testing.T) {
 
 func TestCancelWhileWaitingForSendInit(t *testing.T) {
 	dev := &idleDev{}
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = flagAfter(50 * time.Millisecond).Load
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{Cancel: flagAfter(50 * time.Millisecond).Load}); err != nil {
+		t.Fatal(err)
+	}
 
-	err := e.ProcessStream(dev)
+	err := e.ProcessStream()
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -601,11 +625,13 @@ func TestCancelWhileWaitingForSendInit(t *testing.T) {
 func TestCancelWhileSenderWaitsForAck(t *testing.T) {
 	dev := &idleDev{}
 	dev.in.Write(frame(t, 0, 'Y', ""))
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = flagAfter(50 * time.Millisecond).Load
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{Cancel: flagAfter(50 * time.Millisecond).Load}); err != nil {
+		t.Fatal(err)
+	}
 
 	start := time.Now()
-	err := e.Send(dev, "f", []byte("x"))
+	err := e.Send("f", []byte("x"))
 	if !errors.Is(err, kermit.ErrCanceled) || time.Since(start) > 2*time.Second {
 		t.Fatalf("err = %v after %v", err, time.Since(start))
 	}
@@ -621,19 +647,22 @@ func (d *noiseDev) Read(p []byte) (int, error) {
 }
 
 func TestCancelThroughLineNoise(t *testing.T) {
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = flagAfter(50 * time.Millisecond).Load
+	e := kermit.New(&noiseDev{})
+	if err := e.Configure(kermit.Config{Cancel: flagAfter(50 * time.Millisecond).Load}); err != nil {
+		t.Fatal(err)
+	}
 
 	start := time.Now()
-	err := e.ProcessStream(&noiseDev{})
+	err := e.ProcessStream()
 	if !errors.Is(err, kermit.ErrCanceled) || time.Since(start) > 2*time.Second {
 		t.Fatalf("err = %v after %v", err, time.Since(start))
 	}
 }
 
 func TestCallbackCanCancel(t *testing.T) {
-	e := kermit.NewEngine(nil, func([]byte) error { return kermit.ErrCanceled })
-	out, err := receive(t, e,
+	out, err := receive(t, kermit.Config{
+		OnData: func([]byte) error { return kermit.ErrCanceled },
+	},
 		frame(t, 0, 'S', ""), frame(t, 1, 'F', "f"), frame(t, 2, 'D', "x"))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
@@ -646,11 +675,12 @@ func TestCancelledSenderDoesNotSendErrorForPeersError(t *testing.T) {
 	dev := &idleDev{}
 	dev.in.Write(frame(t, 0, 'Y', ""))
 	dev.in.Write(frame(t, 1, 'E', "peer is full"))
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = func() bool { return false }
-	err := e.Send(dev, "f", []byte("x"))
-	var re *kermit.RemoteError
-	if !errors.As(err, &re) {
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{Cancel: func() bool { return false }}); err != nil {
+		t.Fatal(err)
+	}
+	err := e.Send("f", []byte("x"))
+	if _, ok := errors.AsType[*kermit.RemoteError](err); !ok {
 		t.Fatalf("err = %v", err)
 	}
 	if p := lastPacket(dev.out.Bytes()); p == nil || p.Type == 'E' {
@@ -686,11 +716,13 @@ func TestCancelWakesBlockedRead(t *testing.T) {
 		canceled.Store(true)
 		a.SetReadDeadline(time.Now())
 	})
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = canceled.Load
+	e := kermit.New(a)
+	if err := e.Configure(kermit.Config{Cancel: canceled.Load}); err != nil {
+		t.Fatal(err)
+	}
 
 	start := time.Now()
-	err := e.Send(a, "f", []byte("x"))
+	err := e.Send("f", []byte("x"))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v, want ErrCanceled", err)
 	}
@@ -716,10 +748,12 @@ func TestCancelWakesBlockedReceive(t *testing.T) {
 		canceled.Store(true)
 		a.SetReadDeadline(time.Now())
 	})
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = canceled.Load
+	e := kermit.New(a)
+	if err := e.Configure(kermit.Config{Cancel: canceled.Load}); err != nil {
+		t.Fatal(err)
+	}
 
-	if err := e.ProcessStream(a); !errors.Is(err, kermit.ErrCanceled) {
+	if err := e.ProcessStream(); !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
 	// nothing had started, so nothing is sent
@@ -732,10 +766,14 @@ func TestCancelWakesBlockedReceive(t *testing.T) {
 func TestNoErrorPacketAfterBreak(t *testing.T) {
 	// the cancel is noticed while waiting for the ACK to the Break
 	dev := &ackDevice{}
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = func() bool { return len(packets(dev.wrote.Bytes())) >= 5 }
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{
+		Cancel: func() bool { return len(packets(dev.wrote.Bytes())) >= 5 },
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	err := e.Send(dev, "f", []byte("x"))
+	err := e.Send("f", []byte("x"))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -775,10 +813,14 @@ func countType(b []byte, typ byte) (n int) {
 func TestCancelWaitsForLateReply(t *testing.T) {
 	// the reply comes within the grace period, so one error goes out, after it
 	dev := &lateAck{delay: 80 * time.Millisecond}
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = func() bool { return len(packets(dev.wrote.Bytes())) >= 5 }
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{
+		Cancel: func() bool { return len(packets(dev.wrote.Bytes())) >= 5 },
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	err := e.Send(dev, "f", bytes.Repeat([]byte("abcdefgh"), 200))
+	err := e.Send("f", bytes.Repeat([]byte("abcdefgh"), 200))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -791,11 +833,15 @@ func TestCancelWaitsForLateReply(t *testing.T) {
 func TestCancelWithoutReplySendsErrorTwice(t *testing.T) {
 	// No reply in the grace period, so the error goes out twice.
 	dev := &lateAck{delay: 2 * time.Second}
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = func() bool { return len(packets(dev.wrote.Bytes())) >= 1 }
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{
+		Cancel: func() bool { return len(packets(dev.wrote.Bytes())) >= 1 },
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// the Send-Init is acknowledged late, and the cancel comes first
-	err := e.Send(dev, "f", []byte("x"))
+	err := e.Send("f", []byte("x"))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -807,9 +853,13 @@ func TestCancelWithoutReplySendsErrorTwice(t *testing.T) {
 	// after the Send-Init is acknowledged the same device stays silent
 	dev2 := &idleDev{}
 	dev2.in.Write(frame(t, 0, 'Y', ""))
-	e2 := kermit.NewEngine(nil, nil)
-	e2.Cancel = func() bool { return len(packets(dev2.out.Bytes())) >= 2 }
-	if err := e2.Send(dev2, "f", []byte("x")); !errors.Is(err, kermit.ErrCanceled) {
+	e2 := kermit.New(dev2)
+	if err := e2.Configure(kermit.Config{
+		Cancel: func() bool { return len(packets(dev2.out.Bytes())) >= 2 },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e2.Send("f", []byte("x")); !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
 	ps := packets(dev2.out.Bytes())
@@ -822,10 +872,39 @@ func TestCancelWithoutReplySendsErrorTwice(t *testing.T) {
 	}
 }
 
+func TestConfigValidate(t *testing.T) {
+	if err := kermit.DefaultConfig().Validate(); err != nil {
+		t.Fatalf("DefaultConfig failed validation: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  kermit.Config
+	}{
+		{"negative timeout", kermit.Config{Timeout: -time.Second}},
+		{"negative retries", kermit.Config{MaxRetries: -1}},
+	} {
+		e := kermit.New(&idleDev{})
+		if err := tc.cfg.Validate(); !errors.Is(err, kermit.ErrInvalidConfig) {
+			t.Errorf("%s: Validate() = %v, want ErrInvalidConfig", tc.name, err)
+		}
+		if err := e.Configure(tc.cfg); !errors.Is(err, kermit.ErrInvalidConfig) {
+			t.Errorf("%s: Configure() = %v, want ErrInvalidConfig", tc.name, err)
+		}
+	}
+	var zero kermit.Engine
+	if err := zero.Configure(kermit.DefaultConfig()); !errors.Is(err, kermit.ErrInvalidConfig) {
+		t.Errorf("zero Engine Configure() = %v, want ErrInvalidConfig", err)
+	}
+	if err := zero.ProcessStream(); !errors.Is(err, kermit.ErrInvalidConfig) {
+		t.Errorf("zero Engine ProcessStream() = %v, want ErrInvalidConfig", err)
+	}
+	if err := zero.Send("f", nil); !errors.Is(err, kermit.ErrInvalidConfig) {
+		t.Errorf("zero Engine Send() = %v, want ErrInvalidConfig", err)
+	}
+}
+
 func TestInitParamsClampsLargeTimeout(t *testing.T) {
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = 300 * time.Second
-	out, _ := receive(t, e, frame(t, 0, 'S', ""))
+	out, _ := receive(t, kermit.Config{Timeout: 300 * time.Second}, frame(t, 0, 'S', ""))
 	data := initData(t, out)
 	if len(data) < 2 || data[1] != 32+90 {
 		t.Fatalf("TIMO byte = %d, want %d", data[1], 32+90)

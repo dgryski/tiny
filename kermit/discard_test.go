@@ -18,9 +18,10 @@ func TestDiscard(t *testing.T) {
 	} {
 		discards := 0
 		var got []byte
-		e := kermit.NewEngine(nil, func(p []byte) error { got = append(got, p...); return nil })
-		e.OnDiscard = func() error { discards++; return nil }
-		_, err := receive(t, e,
+		_, err := receive(t, kermit.Config{
+			OnData:    func(p []byte) error { got = append(got, p...); return nil },
+			OnDiscard: func() error { discards++; return nil },
+		},
 			frame(t, 0, 'S', ""),
 			frame(t, 1, 'F', "a"),
 			frame(t, 2, 'D', "x"),
@@ -42,9 +43,9 @@ func TestDiscard(t *testing.T) {
 func TestDiscardOnce(t *testing.T) {
 	// The ACK for Z is lost, so the sender repeats it.
 	discards := 0
-	e := kermit.NewEngine(nil, nil)
-	e.OnDiscard = func() error { discards++; return nil }
-	_, err := receive(t, e,
+	_, err := receive(t, kermit.Config{
+		OnDiscard: func() error { discards++; return nil },
+	},
 		frame(t, 0, 'S', ""),
 		frame(t, 1, 'F', "a"),
 		frame(t, 2, 'Z', "D"),
@@ -61,9 +62,9 @@ func TestDiscardOnce(t *testing.T) {
 
 func TestDiscardError(t *testing.T) {
 	boom := errors.New("boom")
-	e := kermit.NewEngine(nil, nil)
-	e.OnDiscard = func() error { return boom }
-	out, err := receive(t, e,
+	out, err := receive(t, kermit.Config{
+		OnDiscard: func() error { return boom },
+	},
 		frame(t, 0, 'S', ""),
 		frame(t, 1, 'F', "a"),
 		frame(t, 2, 'Z', "D"),

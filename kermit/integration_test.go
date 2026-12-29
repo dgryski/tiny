@@ -72,12 +72,15 @@ func TestEngineAgainstCKermit(t *testing.T) {
 
 			var name string
 			var got bytes.Buffer
-			e := kermit.NewEngine(
-				func(f string) error { name = filepath.Base(f); return nil },
-				func(b []byte) error { got.Write(b); return nil },
-			)
+			e := kermit.New(conn)
+			if err := e.Configure(kermit.Config{
+				OnHeader: func(f []byte) error { name = filepath.Base(string(f)); return nil },
+				OnData:   func(b []byte) error { got.Write(b); return nil },
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-			if err := e.ProcessStream(conn); err != nil {
+			if err := e.ProcessStream(); err != nil {
 				t.Fatalf("ProcessStream: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 			}
 			_ = conn.Close()
@@ -141,9 +144,11 @@ func TestEngineSendToCKermit(t *testing.T) {
 			defer conn.Close()
 			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
-			e := kermit.NewEngine(nil, nil)
-			e.Timeout = time.Second
-			if err := e.Send(pollConn{conn}, tc.name, tc.content); err != nil {
+			e := kermit.New(pollConn{conn})
+			if err := e.Configure(kermit.Config{Timeout: time.Second}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Send(tc.name, tc.content); err != nil {
 				t.Fatalf("Send: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 			}
 			// Send returns after the final ACK.
@@ -213,11 +218,14 @@ func TestFilenamesFromCKermit(t *testing.T) {
 			conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 			var got string
-			e := kermit.NewEngine(
-				func(f string) error { got = filepath.Base(f); return nil },
-				func(b []byte) error { return nil },
-			)
-			if err := e.ProcessStream(conn); err != nil {
+			e := kermit.New(conn)
+			if err := e.Configure(kermit.Config{
+				OnHeader: func(f []byte) error { got = filepath.Base(string(f)); return nil },
+				OnData:   func(b []byte) error { return nil },
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.ProcessStream(); err != nil {
 				t.Fatalf("ProcessStream: %v", err)
 			}
 			conn.Close()
@@ -261,9 +269,11 @@ func TestFilenamesToCKermit(t *testing.T) {
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(10 * time.Second))
 
-			e := kermit.NewEngine(nil, nil)
-			e.Timeout = time.Second
-			if err := e.Send(pollConn{conn}, name, []byte("x")); err != nil {
+			e := kermit.New(pollConn{conn})
+			if err := e.Configure(kermit.Config{Timeout: time.Second}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Send(name, []byte("x")); err != nil {
 				t.Fatalf("Send: %v", err)
 			}
 			conn.Close()
@@ -337,9 +347,11 @@ func TestSendHonorsCKermitParameters(t *testing.T) {
 	conn := &teeConn{Conn: c}
 
 	content := bytes.Repeat([]byte("0123456789abcdef"), 40)
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = time.Second
-	if err := e.Send(pollConn{conn}, "p.bin", content); err != nil {
+	e := kermit.New(pollConn{conn})
+	if err := e.Configure(kermit.Config{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Send("p.bin", content); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	c.Close()
@@ -416,8 +428,13 @@ func TestReceiveHonorsCKermitParameters(t *testing.T) {
 	conn := &teeConn{Conn: c}
 
 	var got bytes.Buffer
-	e := kermit.NewEngine(nil, func(b []byte) error { got.Write(b); return nil })
-	if err := e.ProcessStream(conn); err != nil {
+	e := kermit.New(conn)
+	if err := e.Configure(kermit.Config{
+		OnData: func(b []byte) error { got.Write(b); return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ProcessStream(); err != nil {
 		t.Fatalf("ProcessStream: %v", err)
 	}
 	c.Close()
@@ -482,9 +499,11 @@ func TestErrorPacketFromCKermit(t *testing.T) {
 	c, _, _ := ckermitReceiver(t, "set receive confirm on,")
 	conn := &teeConn{Conn: c}
 
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = time.Second
-	err := e.Send(pollConn{conn}, "x.bin", []byte("data"))
+	e := kermit.New(pollConn{conn})
+	if err := e.Configure(kermit.Config{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	err := e.Send("x.bin", []byte("data"))
 	var re *kermit.RemoteError
 	if !errors.As(err, &re) {
 		t.Fatalf("err = %v, want the error packet from C-Kermit", err)
@@ -505,9 +524,11 @@ func TestOurErrorPacketStopsCKermit(t *testing.T) {
 
 	// 50 prefix characters quote to 100 bytes, more than a packet holds.
 	name := string(bytes.Repeat([]byte("#"), 50))
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = time.Second
-	err := e.Send(pollConn{conn}, name, []byte("data"))
+	e := kermit.New(pollConn{conn})
+	if err := e.Configure(kermit.Config{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	err := e.Send(name, []byte("data"))
 	if !errors.Is(err, kermit.ErrTooLong) {
 		t.Fatalf("err = %v, want ErrTooLong", err)
 	}
@@ -555,14 +576,19 @@ func TestReceiverErrorStopsCKermit(t *testing.T) {
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 
 	calls := 0
-	e := kermit.NewEngine(nil, func([]byte) error {
-		calls++
-		if calls == 2 {
-			return errors.New("flash full")
-		}
-		return nil
-	})
-	if err := e.ProcessStream(c); err == nil {
+	e := kermit.New(c)
+	if err := e.Configure(kermit.Config{
+		OnData: func([]byte) error {
+			calls++
+			if calls == 2 {
+				return errors.New("flash full")
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ProcessStream(); err == nil {
 		t.Fatal("ProcessStream succeeded although the callback failed")
 	}
 	if !waitExit(cmd, 5*time.Second) {
@@ -585,10 +611,14 @@ func TestCancelSendToCKermit(t *testing.T) {
 	c, cmd, out := ckermitReceiver(t, "set receive confirm off,")
 	conn := &teeConn{Conn: c}
 
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = time.Second
-	e.Cancel = func() bool { return len(packets(conn.bytes())) >= 8 }
-	err := e.Send(pollConn{conn}, "big.bin", bytes.Repeat([]byte("0123456789"), 5000))
+	e := kermit.New(pollConn{conn})
+	if err := e.Configure(kermit.Config{
+		Timeout: time.Second,
+		Cancel:  func() bool { return len(packets(conn.bytes())) >= 8 },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := e.Send("big.bin", bytes.Repeat([]byte("0123456789"), 5000))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -604,11 +634,15 @@ func TestCancelByTimeSendToCKermit(t *testing.T) {
 
 	// The first Send-Init is lost, so the transfer starts after the 1 second retry.
 	deadline := time.Now().Add(2500 * time.Millisecond)
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = time.Second
-	e.Cancel = func() bool { return time.Now().After(deadline) }
 	slow := slowConn{Conn: conn, pause: 20 * time.Millisecond}
-	err := e.Send(pollConn{slow}, "slow.bin", bytes.Repeat([]byte("0123456789"), 10000))
+	e := kermit.New(pollConn{slow})
+	if err := e.Configure(kermit.Config{
+		Timeout: time.Second,
+		Cancel:  func() bool { return time.Now().After(deadline) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := e.Send("slow.bin", bytes.Repeat([]byte("0123456789"), 10000))
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -651,9 +685,14 @@ func TestCancelReceiveFromCKermit(t *testing.T) {
 	conn := &teeConn{Conn: c}
 
 	calls := 0
-	e := kermit.NewEngine(nil, func([]byte) error { calls++; return nil })
-	e.Cancel = func() bool { return calls >= 5 }
-	err = e.ProcessStream(conn)
+	e := kermit.New(conn)
+	if err := e.Configure(kermit.Config{
+		OnData: func([]byte) error { calls++; return nil },
+		Cancel: func() bool { return calls >= 5 },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = e.ProcessStream()
 	if !errors.Is(err, kermit.ErrCanceled) {
 		t.Fatalf("err = %v", err)
 	}

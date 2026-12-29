@@ -204,7 +204,7 @@ func flashBoard(t *testing.T, target, port string) {
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("flashing %s: %v\n%s", target, err, b)
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if m, _ := filepath.Glob(port); len(m) > 0 {
 			time.Sleep(time.Second) // let the firmware start
 			return
@@ -220,12 +220,20 @@ type peer struct {
 	usable    func(l *link) bool
 }
 
-func deviceEngine(onHeader func(string) error, onData func([]byte) error) *kermit.Engine {
-	e := kermit.NewEngine(onHeader, onData)
-	e.Timeout = 2 * time.Second
-	e.MaxRetries = 10
+func deviceConfig(onHeader func([]byte) error, onData func([]byte) error) kermit.Config {
 	deadline := time.Now().Add(90 * time.Second)
-	e.Cancel = func() bool { return time.Now().After(deadline) }
+	return kermit.Config{
+		Timeout:    2 * time.Second,
+		MaxRetries: 10,
+		Cancel:     func() bool { return time.Now().After(deadline) },
+		OnHeader:   onHeader,
+		OnData:     onData,
+	}
+}
+
+func deviceEngine(rw kermit.SerialDevice, onHeader func([]byte) error, onData func([]byte) error) *kermit.Engine {
+	e := kermit.New(rw)
+	_ = e.Configure(deviceConfig(onHeader, onData))
 	return e
 }
 
@@ -234,16 +242,16 @@ var goPeer = peer{
 	usable: func(*link) bool { return true },
 	roundTrip: func(t *testing.T, l *link, name string, data []byte) (string, []byte, error) {
 		dev := l.serial()
-		if err := deviceEngine(nil, nil).Send(dev, name, data); err != nil {
+		if err := deviceEngine(dev, nil, nil).Send(name, data); err != nil {
 			return "", nil, fmt.Errorf("sending: %w", err)
 		}
 		var gotName string
 		var got []byte
-		e := deviceEngine(
-			func(n string) error { gotName = n; return nil },
+		e := deviceEngine(dev,
+			func(n []byte) error { gotName = string(n); return nil },
 			func(p []byte) error { got = append(got, p...); return nil },
 		)
-		if err := e.ProcessStream(dev); err != nil {
+		if err := e.ProcessStream(); err != nil {
 			return gotName, got, fmt.Errorf("receiving: %w", err)
 		}
 		return gotName, got, nil
@@ -409,7 +417,7 @@ func TestDevice(t *testing.T) {
 				l := d.newLink(t)
 				dev := l.serial()
 				big := bytes.Repeat([]byte("0123456789"), l.capacity/10+100)
-				err := deviceEngine(nil, nil).Send(dev, "big.bin", big)
+				err := deviceEngine(dev, nil, nil).Send("big.bin", big)
 				var re *kermit.RemoteError
 				if !errors.As(err, &re) {
 					t.Fatalf("Send returned %v, want the device's error packet", err)
@@ -422,10 +430,14 @@ func TestDevice(t *testing.T) {
 				l := d.newLink(t)
 				var sent int
 				dev := writeCounter{l.serial(), &sent}
-				e := deviceEngine(nil, nil)
-				cancel := e.Cancel
-				e.Cancel = func() bool { return sent >= 12 || cancel() }
-				err := e.Send(dev, "big.bin", bytes.Repeat([]byte("0123456789"), 1000))
+				cfg := deviceConfig(nil, nil)
+				cancel := cfg.Cancel
+				cfg.Cancel = func() bool { return sent >= 12 || cancel() }
+				e := kermit.New(dev)
+				if err := e.Configure(cfg); err != nil {
+					t.Fatal(err)
+				}
+				err := e.Send("big.bin", bytes.Repeat([]byte("0123456789"), 1000))
 				if !errors.Is(err, kermit.ErrCanceled) {
 					t.Fatalf("Send returned %v", err)
 				}
@@ -436,14 +448,18 @@ func TestDevice(t *testing.T) {
 				l := d.newLink(t)
 				dev := l.serial()
 				data := bytes.Repeat([]byte("0123456789"), 1000)
-				if err := deviceEngine(nil, nil).Send(dev, "back.bin", data); err != nil {
+				if err := deviceEngine(dev, nil, nil).Send("back.bin", data); err != nil {
 					t.Fatal(err)
 				}
 				calls := 0
-				e := deviceEngine(nil, func([]byte) error { calls++; return nil })
-				cancel := e.Cancel
-				e.Cancel = func() bool { return calls >= 3 || cancel() }
-				if err := e.ProcessStream(dev); !errors.Is(err, kermit.ErrCanceled) {
+				cfg := deviceConfig(nil, func([]byte) error { calls++; return nil })
+				cancel := cfg.Cancel
+				cfg.Cancel = func() bool { return calls >= 3 || cancel() }
+				e := kermit.New(dev)
+				if err := e.Configure(cfg); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.ProcessStream(); !errors.Is(err, kermit.ErrCanceled) {
 					t.Fatalf("ProcessStream returned %v", err)
 				}
 				assertRoundTrip(t, l)

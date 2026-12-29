@@ -2,7 +2,7 @@
 // serial line or any other byte stream, using only the basic features.
 //
 // Read must return (0, nil) when no byte is waiting, so the engine can see a
-// timeout or a cancel. Transfers only allocate for received file names.
+// timeout or a cancel. Transfers do not allocate.
 package kermit
 
 import (
@@ -46,40 +46,70 @@ type packet struct {
 	Check uint8  // block check character
 }
 
-// Engine sends and receives files, one transfer at a time. Only Cancel may
-// be set from another goroutine.
-type Engine struct {
+// Config holds the settings for an Engine. Start from DefaultConfig and
+// change what you need.
+type Config struct {
 	// Timeout bounds how long one packet read may take. Zero uses
 	// the peer's request, or waits forever if it makes none.
 	Timeout time.Duration
 
-	// MaxRetries is the number of consecutive failures tolerated. Zero means 5.
+	// MaxRetries is the number of consecutive failures tolerated.
+	// Zero uses the default (5).
 	MaxRetries int
 
 	// Cancel is polled during a transfer. When true, the transfer ends with
 	// an error packet and ErrCanceled. A blocking Read needs a read deadline.
 	Cancel func() bool
 
+	// OnHeader is called with the name of each received file. The slice
+	// aliases the Engine buffer until the next packet. It may be nil.
+	// An error stops the transfer.
+	OnHeader func(name []byte) error
+
+	// OnData is called with each received chunk of file data. The slice
+	// aliases the Engine buffer until the next packet. It may be nil.
+	// An error stops the transfer.
+	OnData func(payload []byte) error
+
 	// OnDiscard is called when the sender abandons the file being received,
 	// so the caller can drop what it has stored. It may be nil. An error
 	// stops the transfer.
 	OnDiscard func() error
+}
 
-	state    stateID
-	seq      uint8
-	onData   func(payload []byte) error
-	onHeader func(filename string) error
+// DefaultConfig returns a Config with default settings.
+func DefaultConfig() Config {
+	return Config{
+		MaxRetries: defaultRetries,
+	}
+}
 
-	peer    peerParams
-	pending bool // a packet is sent and not yet acknowledged
-	started bool // the receiver acknowledged the Send-Init
-	sinit   [9]byte
+// Validate reports whether c has valid settings.
+func (c Config) Validate() error {
+	if c.Timeout < 0 || c.MaxRetries < 0 {
+		return errInvalidConfig
+	}
+	return nil
+}
 
+// Engine sends and receives files over an io.ReadWriter, one transfer at a
+// time. Only Config.Cancel may be triggered from another goroutine.
+type Engine struct {
+	rw  io.ReadWriter
+	cfg Config
+
+	peer   peerParams
 	remote RemoteError
 
-	rx   rxBuf
-	tx   [txSize]byte
-	data [maxDataLen]byte
+	state   stateID
+	seq     uint8
+	pending bool // a packet is sent and not yet acknowledged
+	started bool // the receiver acknowledged the Send-Init
+
+	sinit [9]byte
+	rx    rxBuf
+	tx    [txSize]byte
+	data  [maxDataLen]byte
 }
 
 // rxBuf holds one received packet. packet.Data points into it until the next read.
@@ -144,14 +174,14 @@ func (pp *peerParams) parse(d []byte) {
 }
 
 func (e *Engine) timeoutFor() time.Duration {
-	if e.Timeout > 0 {
-		return e.Timeout
+	if e.cfg.Timeout > 0 {
+		return e.cfg.Timeout
 	}
 	return e.peer.timeout
 }
 
 func (e *Engine) canceled() bool {
-	return e.Cancel != nil && e.Cancel()
+	return e.cfg.Cancel != nil && e.cfg.Cancel()
 }
 
 func isCanceled(err error) bool {
@@ -172,8 +202,8 @@ func isTimeout(err error) bool {
 }
 
 func (e *Engine) retries() int {
-	if e.MaxRetries > 0 {
-		return e.MaxRetries
+	if e.cfg.MaxRetries > 0 {
+		return e.cfg.MaxRetries
 	}
 	return defaultRetries
 }
@@ -183,15 +213,25 @@ func recoverable(err error) bool {
 	return ok && (e == errChecksum || e == errMalformed || e == ErrTimeout)
 }
 
-// NewEngine returns an Engine. A received file calls onHeader with its name,
-// then onData with each piece. Either may be nil. An error stops the transfer.
-func NewEngine(onHeader func(string) error, onData func([]byte) error) *Engine {
+// New returns an Engine using rw with DefaultConfig. It performs no I/O.
+func New(rw io.ReadWriter) *Engine {
 	return &Engine{
-		state:    stateIdle,
-		seq:      0,
-		onHeader: onHeader,
-		onData:   onData,
+		rw:    rw,
+		cfg:   DefaultConfig(),
+		state: stateIdle,
 	}
+}
+
+// Configure validates and applies cfg to e.
+func (e *Engine) Configure(cfg Config) error {
+	if e.rw == nil {
+		return errInvalidConfig
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	e.cfg = cfg
+	return nil
 }
 
 type errCode uint8
@@ -204,6 +244,7 @@ const (
 	errState
 	errTimeout
 	errCanceled
+	errInvalidConfig
 )
 
 const (
@@ -215,6 +256,9 @@ const (
 
 	// ErrTooLong is returned when a file name does not fit in one packet.
 	ErrTooLong = errTooLong
+
+	// ErrInvalidConfig is returned when Config fails validation or rw is nil.
+	ErrInvalidConfig = errInvalidConfig
 )
 
 func (e errCode) Error() string {
@@ -233,6 +277,8 @@ func (e errCode) Error() string {
 		return "kermit: protocol state mismatch"
 	case errCanceled:
 		return "kermit: canceled"
+	case errInvalidConfig:
+		return "kermit: invalid config"
 	}
 	return "kermit: unknown error"
 }
@@ -289,8 +335,8 @@ func unquoteWith(b []byte, q byte) []byte {
 
 func printable(b byte) bool { return b >= charOffset && b < 127 }
 
-func (e *Engine) encode(sd io.ReadWriter, seq uint8, typ byte, data []byte) error {
-	return encodePacket(sd, e.tx[:], seq, typ, data, int(e.peer.npad), e.peer.padc, e.peer.eol)
+func (e *Engine) encode(seq uint8, typ byte, data []byte) error {
+	return encodePacket(e.rw, e.tx[:], seq, typ, data, int(e.peer.npad), e.peer.padc, e.peer.eol)
 }
 
 // encodePacket builds the frame in buf, which holds txSize bytes.
@@ -320,8 +366,8 @@ func encodePacket(sd io.ReadWriter, buf []byte, seq uint8, typ byte, data []byte
 	return err
 }
 
-func (e *Engine) decode(sd io.ReadWriter) (packet, error) {
-	return decodePacket(sd, e.timeoutFor(), &e.rx, e.Cancel)
+func (e *Engine) decode() (packet, error) {
+	return decodePacket(e.rw, e.timeoutFor(), &e.rx, e.cfg.Cancel)
 }
 
 // readFull fills buf. A zero deadline never expires.
@@ -410,9 +456,12 @@ func decodeUntil(sd io.ReadWriter, deadline time.Time, rx *rxBuf, cancel func() 
 	return p, nil
 }
 
-// ProcessStream receives one or more files from a sender on rw. It returns
-// nil when the sender ends the transfer.
-func (e *Engine) ProcessStream(rw io.ReadWriter) error {
+// ProcessStream receives one or more files from a sender. It returns nil
+// when the sender ends the transfer.
+func (e *Engine) ProcessStream() error {
+	if e.rw == nil {
+		return errInvalidConfig
+	}
 	e.state = stateIdle
 	e.seq = 0
 	e.peer = defaultPeer()
@@ -420,25 +469,25 @@ func (e *Engine) ProcessStream(rw io.ReadWriter) error {
 	fails := 0
 	for {
 		if e.canceled() {
-			return e.cancelReceive(rw)
+			return e.cancelReceive()
 		}
-		p, err := e.decode(rw)
+		p, err := e.decode()
 		if err != nil {
 			// A read deadline set by the caller to wake Read counts as a cancel.
 			if isCanceled(err) || e.canceled() {
-				return e.cancelReceive(rw)
+				return e.cancelReceive()
 			}
 			if recoverable(err) {
 				fails++
 				if fails <= e.retries() {
 					if isTimeout(err) && e.state != stateIdle {
-						e.sendACKOrNAK(rw, typeACK, (e.seq-1)&63, nil)
+						e.sendACKOrNAK(typeACK, (e.seq-1)&63, nil)
 					} else {
-						e.sendACKOrNAK(rw, typeNAK, e.seq, nil)
+						e.sendACKOrNAK(typeNAK, e.seq, nil)
 					}
 					continue
 				}
-				e.sendError(rw, "too many retries")
+				e.sendError("too many retries")
 			}
 			e.state = stateError
 			return err
@@ -453,18 +502,18 @@ func (e *Engine) ProcessStream(rw io.ReadWriter) error {
 			// A peer that keeps repeating a packet counts as a failure.
 			fails++
 			if fails > e.retries() {
-				e.sendError(rw, "too many retries")
+				e.sendError("too many retries")
 				return ErrTimeout
 			}
 			if p.Seq == ((e.seq - 1) & 63) {
 				if p.Type == typeSendInit {
-					e.sendACKOrNAK(rw, typeACK, p.Seq, e.initParams())
+					e.sendACKOrNAK(typeACK, p.Seq, e.initParams())
 				} else {
-					e.sendACKOrNAK(rw, typeACK, p.Seq, nil)
+					e.sendACKOrNAK(typeACK, p.Seq, nil)
 				}
 				continue
 			}
-			e.sendACKOrNAK(rw, typeNAK, e.seq, nil)
+			e.sendACKOrNAK(typeNAK, e.seq, nil)
 			continue
 		}
 		fails = 0
@@ -474,87 +523,86 @@ func (e *Engine) ProcessStream(rw io.ReadWriter) error {
 			if p.Type == typeSendInit {
 				e.state = stateReceiveInit
 				e.peer.parse(p.Data)
-				e.sendACKOrNAK(rw, typeACK, e.seq, e.initParams())
+				e.sendACKOrNAK(typeACK, e.seq, e.initParams())
 				e.seq = (e.seq + 1) & 63
 			} else {
-				e.sendError(rw, "unexpected initial packet")
+				e.sendError("unexpected initial packet")
 				return errProtocol
 			}
 
 		case stateReceiveInit, stateFileDone:
 			switch p.Type {
 			case typeFileHeader:
-				filename := string(unquoteWith(p.Data, e.peer.qctl))
-				if e.onHeader != nil {
-					if err := e.onHeader(filename); err != nil {
-						e.sendError(rw, callbackText(err, "failed to open file"))
+				if e.cfg.OnHeader != nil {
+					if err := e.cfg.OnHeader(unquoteWith(p.Data, e.peer.qctl)); err != nil {
+						e.sendError(callbackText(err, "failed to open file"))
 						return err
 					}
 				}
 				e.state = stateReceiveFile
-				e.sendACKOrNAK(rw, typeACK, e.seq, nil)
+				e.sendACKOrNAK(typeACK, e.seq, nil)
 				e.seq = (e.seq + 1) & 63
 
 			case typeBreak:
 				e.state = stateComplete
-				e.sendACKOrNAK(rw, typeACK, e.seq, nil)
+				e.sendACKOrNAK(typeACK, e.seq, nil)
 				return nil
 
 			default:
-				e.sendError(rw, "expected file header or break")
+				e.sendError("expected file header or break")
 				return errState
 			}
 
 		case stateReceiveFile:
 			switch p.Type {
 			case typeData:
-				if e.onData != nil {
-					if err := e.onData(unquoteWith(p.Data, e.peer.qctl)); err != nil {
-						e.sendError(rw, callbackText(err, "write failure"))
+				if e.cfg.OnData != nil {
+					if err := e.cfg.OnData(unquoteWith(p.Data, e.peer.qctl)); err != nil {
+						e.sendError(callbackText(err, "write failure"))
 						return err
 					}
 				}
-				e.sendACKOrNAK(rw, typeACK, e.seq, nil)
+				e.sendACKOrNAK(typeACK, e.seq, nil)
 				e.seq = (e.seq + 1) & 63
 
 			case typeEOF:
 				// A Z packet with the data D discards the file.
-				if len(p.Data) == 1 && p.Data[0] == 'D' && e.OnDiscard != nil {
-					if err := e.OnDiscard(); err != nil {
-						e.sendError(rw, callbackText(err, "discard failure"))
+				if len(p.Data) == 1 && p.Data[0] == 'D' && e.cfg.OnDiscard != nil {
+					if err := e.cfg.OnDiscard(); err != nil {
+						e.sendError(callbackText(err, "discard failure"))
 						return err
 					}
 				}
 				e.state = stateFileDone
-				e.sendACKOrNAK(rw, typeACK, e.seq, nil)
+				e.sendACKOrNAK(typeACK, e.seq, nil)
 				e.seq = (e.seq + 1) & 63
 
 			default:
-				e.sendError(rw, "expected data or eof")
+				e.sendError("expected data or eof")
 				return errState
 			}
 		}
 	}
 }
 
-func (e *Engine) sendACKOrNAK(sd io.ReadWriter, pType byte, seq uint8, data []byte) {
-	_ = e.encode(sd, seq, pType, data)
+func (e *Engine) sendACKOrNAK(pType byte, seq uint8, data []byte) {
+	_ = e.encode(seq, pType, data)
 }
 
-func (e *Engine) sendError(sd io.ReadWriter, msg string) {
+func (e *Engine) sendError(msg string) {
 	e.state = stateError
 	n := copy(e.data[:], msg)
-	_ = e.encode(sd, e.seq, typeError, e.data[:n])
+	_ = e.encode(e.seq, typeError, e.data[:n])
 }
 
 // abort sends the error with the current and the next sequence number when a
 // packet is unacknowledged, because a peer ignores an unexpected sequence.
-func (e *Engine) abort(sd io.ReadWriter, msg string) {
+func (e *Engine) abort(msg string) {
 	if e.pending {
-		e.sendError(sd, msg)
+		e.sendError(msg)
 		e.seq = (e.seq + 1) & 63
 	}
-	e.sendError(sd, msg)
+	e.sendError(msg)
 }
 
 func errText(err error) string {
@@ -568,8 +616,8 @@ const cancelGrace = 250 * time.Millisecond
 
 // awaitReply waits for the reply to packet seq. C-Kermit discards input that
 // arrives before its reply, so the error packet waits for it.
-func (e *Engine) awaitReply(sd io.ReadWriter, seq uint8) {
-	p, err := decodePacket(sd, cancelGrace, &e.rx, nil)
+func (e *Engine) awaitReply(seq uint8) {
+	p, err := decodePacket(e.rw, cancelGrace, &e.rx, nil)
 	if err != nil {
 		return
 	}
@@ -581,10 +629,10 @@ func (e *Engine) awaitReply(sd io.ReadWriter, seq uint8) {
 
 // cancelReceive ends a canceled receive. The error packet replaces the reply
 // to the sender's next packet.
-func (e *Engine) cancelReceive(sd io.ReadWriter) error {
+func (e *Engine) cancelReceive() error {
 	if e.state != stateIdle {
-		decodePacket(sd, cancelGrace, &e.rx, nil)
-		e.sendError(sd, ErrCanceled.Error())
+		decodePacket(e.rw, cancelGrace, &e.rx, nil)
+		e.sendError(ErrCanceled.Error())
 	}
 	e.state = stateError
 	return ErrCanceled
@@ -593,8 +641,8 @@ func (e *Engine) cancelReceive(sd io.ReadWriter) error {
 // initParams builds the Send-Init data field. It uses no 8-bit prefixing or repeat counts.
 func (e *Engine) initParams() []byte {
 	var secs byte
-	if e.Timeout > 0 {
-		secs = byte(min(e.Timeout/time.Second, 90))
+	if e.cfg.Timeout > 0 {
+		secs = byte(min(e.cfg.Timeout/time.Second, 90))
 	}
 	e.sinit = [9]byte{
 		charOffset + maxDataLen + 3, charOffset + secs, charOffset, '@',
@@ -621,17 +669,17 @@ func appendQuoted(dst []byte, c byte) []byte {
 }
 
 // exchange sends a packet and waits for its ACK. A NAK for the next sequence counts as an ACK.
-func (e *Engine) exchange(sd io.ReadWriter, typ byte, data []byte) (packet, error) {
+func (e *Engine) exchange(typ byte, data []byte) (packet, error) {
 	seq := e.seq
 	maxTries := e.retries()
 	for try := 0; try <= maxTries; try++ {
 		if e.canceled() {
 			if e.pending {
-				e.awaitReply(sd, seq)
+				e.awaitReply(seq)
 			}
 			return packet{}, ErrCanceled
 		}
-		if err := e.encode(sd, seq, typ, data); err != nil {
+		if err := e.encode(seq, typ, data); err != nil {
 			return packet{}, err
 		}
 		e.pending = true
@@ -643,13 +691,13 @@ func (e *Engine) exchange(sd io.ReadWriter, typ byte, data []byte) (packet, erro
 	wait:
 		for ignored := 0; ignored <= maxTries; {
 			if e.canceled() {
-				e.awaitReply(sd, seq)
+				e.awaitReply(seq)
 				return packet{}, ErrCanceled
 			}
-			p, err := decodeUntil(sd, deadline, &e.rx, e.Cancel)
+			p, err := decodeUntil(e.rw, deadline, &e.rx, e.cfg.Cancel)
 			if err != nil {
 				if isCanceled(err) || e.canceled() {
-					e.awaitReply(sd, seq)
+					e.awaitReply(seq)
 					return packet{}, ErrCanceled
 				}
 				if recoverable(err) {
@@ -678,15 +726,18 @@ func (e *Engine) exchange(sd io.ReadWriter, typ byte, data []byte) (packet, erro
 	return packet{}, ErrTimeout
 }
 
-// Send transmits one file named name with the contents data to a receiver on
-// rw. It returns nil when the whole file is acknowledged.
-func (e *Engine) Send(rw io.ReadWriter, name string, data []byte) error {
+// Send transmits one file named name with the contents data to a receiver.
+// It returns nil when the whole file is acknowledged.
+func (e *Engine) Send(name string, data []byte) error {
+	if e.rw == nil {
+		return errInvalidConfig
+	}
 	e.started = false
-	err := e.send(rw, name, data)
+	err := e.send(name, data)
 	if err != nil {
 		// Tell the peer, unless it sent the error.
 		if _, remote := err.(*RemoteError); e.started && !remote {
-			e.abort(rw, errText(err))
+			e.abort(errText(err))
 		}
 		e.state = stateError
 	} else {
@@ -695,7 +746,7 @@ func (e *Engine) Send(rw io.ReadWriter, name string, data []byte) error {
 	return err
 }
 
-func (e *Engine) send(rw io.ReadWriter, name string, data []byte) error {
+func (e *Engine) send(name string, data []byte) error {
 	if len(name) > maxDataLen {
 		return errTooLong
 	}
@@ -707,7 +758,7 @@ func (e *Engine) send(rw io.ReadWriter, name string, data []byte) error {
 		return ErrCanceled
 	}
 
-	ack, err := e.exchange(rw, typeSendInit, e.initParams())
+	ack, err := e.exchange(typeSendInit, e.initParams())
 	if err != nil {
 		return err
 	}
@@ -722,7 +773,7 @@ func (e *Engine) send(rw io.ReadWriter, name string, data []byte) error {
 		}
 		fname = appendQuoted(fname, name[i])
 	}
-	if _, err := e.exchange(rw, typeFileHeader, fname); err != nil {
+	if _, err := e.exchange(typeFileHeader, fname); err != nil {
 		return err
 	}
 
@@ -735,16 +786,16 @@ func (e *Engine) send(rw io.ReadWriter, name string, data []byte) error {
 			out = appendQuoted(out, data[0])
 			data = data[1:]
 		}
-		if _, err := e.exchange(rw, typeData, out); err != nil {
+		if _, err := e.exchange(typeData, out); err != nil {
 			return err
 		}
 	}
 
-	if _, err := e.exchange(rw, typeEOF, nil); err != nil {
+	if _, err := e.exchange(typeEOF, nil); err != nil {
 		return err
 	}
 	// After the Break there is nothing left to cancel.
 	e.started = false
-	_, err = e.exchange(rw, typeBreak, nil)
+	_, err = e.exchange(typeBreak, nil)
 	return err
 }

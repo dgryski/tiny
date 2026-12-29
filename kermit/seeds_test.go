@@ -38,16 +38,19 @@ var seedsProcessStream = [][]byte{
 // panic or hang.
 func checkProcessStream(t *testing.T, in []byte) {
 	m := &mockSerial{in: bytes.NewBuffer(in), out: &bytes.Buffer{}}
-	e := kermit.NewEngine(
-		func(name string) error { return nil },
-		func(p []byte) error {
+	e := kermit.New(m)
+	if err := e.Configure(kermit.Config{
+		OnHeader: func(name []byte) error { return nil },
+		OnData: func(p []byte) error {
 			if len(p) > kermit.MaxData {
 				t.Fatalf("OnData got %d bytes", len(p))
 			}
 			return nil
 		},
-	)
-	_ = e.ProcessStream(m)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.ProcessStream()
 
 	// Output must decode as ACK, NAK or error.
 	for bytes.IndexByte(m.out.Bytes(), kermit.Mark) >= 0 {
@@ -130,18 +133,21 @@ func checkSendReceive(t *testing.T, name string, content []byte) {
 		t.Skip()
 	}
 	dev := &ackDevice{}
-	if err := kermit.NewEngine(nil, nil).Send(dev, name, content); err != nil {
+	if err := kermit.New(dev).Send(name, content); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
 	var gotName string
 	var got bytes.Buffer
-	recv := kermit.NewEngine(
-		func(n string) error { gotName = n; return nil },
-		func(p []byte) error { got.Write(p); return nil },
-	)
 	m := &mockSerial{in: &dev.wrote, out: &bytes.Buffer{}}
-	if err := recv.ProcessStream(m); err != nil && err != io.EOF {
+	recv := kermit.New(m)
+	if err := recv.Configure(kermit.Config{
+		OnHeader: func(n []byte) error { gotName = string(n); return nil },
+		OnData:   func(p []byte) error { got.Write(p); return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recv.ProcessStream(); err != nil && err != io.EOF {
 		t.Fatalf("ProcessStream: %v", err)
 	}
 	if gotName != name || !bytes.Equal(got.Bytes(), content) {
@@ -166,15 +172,24 @@ func checkSendCancel(t *testing.T, name string, content []byte, cancelAt uint8) 
 		t.Skip()
 	}
 	dev := &ackDevice{}
-	e := kermit.NewEngine(nil, nil)
-	e.Cancel = func() bool { return len(packets(dev.wrote.Bytes())) >= int(cancelAt) }
+	e := kermit.New(dev)
+	if err := e.Configure(kermit.Config{
+		Cancel: func() bool { return len(packets(dev.wrote.Bytes())) >= int(cancelAt) },
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	err := e.Send(dev, name, content)
+	err := e.Send(name, content)
 	wrote := dev.wrote.Bytes()
 
 	var got bytes.Buffer
-	recv := kermit.NewEngine(nil, func(p []byte) error { got.Write(p); return nil })
-	rerr := recv.ProcessStream(&mockSerial{in: bytes.NewBuffer(append([]byte(nil), wrote...)), out: &bytes.Buffer{}})
+	recv := kermit.New(&mockSerial{in: bytes.NewBuffer(append([]byte(nil), wrote...)), out: &bytes.Buffer{}})
+	if err := recv.Configure(kermit.Config{
+		OnData: func(p []byte) error { got.Write(p); return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rerr := recv.ProcessStream()
 
 	switch {
 	case err == nil:
@@ -187,8 +202,7 @@ func checkSendCancel(t *testing.T, name string, content []byte, cancelAt uint8) 
 			return
 		}
 		if last.Type == 'E' {
-			var re *kermit.RemoteError
-			if !errors.As(rerr, &re) {
+			if _, ok := errors.AsType[*kermit.RemoteError](rerr); !ok {
 				t.Fatalf("receiver err = %v, want the sender's error packet", rerr)
 			}
 			return

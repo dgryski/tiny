@@ -34,30 +34,31 @@ func (p poller) Read(b []byte) (int, error) {
 func main() {
 	dev := poller{device()}
 
-	recv := kermit.NewEngine(
-		func(name string) error {
+	eng := kermit.New(dev)
+	recvCfg := kermit.Config{
+		OnHeader: func(name []byte) error {
 			nameN = copy(nameBuf[:], name)
 			storeN = 0
 			return nil
 		},
-		func(p []byte) error {
+		OnData: func(p []byte) error {
 			if storeN+len(p) > maxFile {
 				return errFull
 			}
 			storeN += copy(store[storeN:], p)
 			return nil
 		},
-	)
-
-	send := kermit.NewEngine(nil, nil)
-	send.Timeout = 2 * time.Second
+	}
+	sendCfg := kermit.Config{Timeout: 2 * time.Second}
 
 	for {
-		if err := recv.ProcessStream(dev); err != nil {
+		_ = eng.Configure(recvCfg)
+		if err := eng.ProcessStream(); err != nil {
 			continue
 		}
 		// Let the peer start listening.
 		time.Sleep(200 * time.Millisecond)
-		_ = send.Send(dev, string(nameBuf[:nameN]), store[:storeN])
+		_ = eng.Configure(sendCfg)
+		_ = eng.Send(string(nameBuf[:nameN]), store[:storeN])
 	}
 }

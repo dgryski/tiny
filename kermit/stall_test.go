@@ -48,28 +48,32 @@ func finishes(t *testing.T, f func() error) error {
 }
 
 func TestReceiveTimesOutOnNoise(t *testing.T) {
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = 100 * time.Millisecond
-	err := finishes(t, func() error { return e.ProcessStream(&repeat{in: []byte("x")}) })
+	e := kermit.New(&repeat{in: []byte("x")})
+	if err := e.Configure(kermit.Config{Timeout: 100 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	err := finishes(t, e.ProcessStream)
 	if !errors.Is(err, kermit.ErrTimeout) {
 		t.Fatalf("got %v, want ErrTimeout", err)
 	}
 }
 
 func TestSendTimesOutOnStaleACKs(t *testing.T) {
-	e := kermit.NewEngine(nil, nil)
-	e.Timeout = 100 * time.Millisecond
 	line := &repeat{in: packetBytes(t, 5, 'Y')}
-	err := finishes(t, func() error { return e.Send(line, "f", []byte("x")) })
+	e := kermit.New(line)
+	if err := e.Configure(kermit.Config{Timeout: 100 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	err := finishes(t, func() error { return e.Send("f", []byte("x")) })
 	if !errors.Is(err, kermit.ErrTimeout) {
 		t.Fatalf("got %v, want ErrTimeout", err)
 	}
 }
 
 func TestSendGivesUpOnStaleACKsWithoutTimeout(t *testing.T) {
-	e := kermit.NewEngine(nil, nil)
 	line := &repeat{in: packetBytes(t, 5, 'Y')}
-	err := finishes(t, func() error { return e.Send(line, "f", []byte("x")) })
+	e := kermit.New(line)
+	err := finishes(t, func() error { return e.Send("f", []byte("x")) })
 	if !errors.Is(err, kermit.ErrTimeout) {
 		t.Fatalf("got %v, want ErrTimeout", err)
 	}
@@ -77,9 +81,9 @@ func TestSendGivesUpOnStaleACKsWithoutTimeout(t *testing.T) {
 
 func TestReceiveGivesUpOnRepeatedPacket(t *testing.T) {
 	// The Send-Init is accepted once, then every copy is a duplicate.
-	e := kermit.NewEngine(nil, nil)
 	line := &repeat{in: packetBytes(t, 0, 'S')}
-	err := finishes(t, func() error { return e.ProcessStream(line) })
+	e := kermit.New(line)
+	err := finishes(t, e.ProcessStream)
 	if !errors.Is(err, kermit.ErrTimeout) {
 		t.Fatalf("got %v, want ErrTimeout", err)
 	}
