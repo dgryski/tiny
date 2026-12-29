@@ -7,6 +7,7 @@ package kermit
 
 import (
 	"io"
+	"runtime"
 	"time"
 )
 
@@ -335,11 +336,14 @@ func readFull(sd io.ReadWriter, buf []byte, deadline time.Time, cancel func() bo
 		if err != nil {
 			return err
 		}
-		if n == 0 && cancel != nil && cancel() {
+		if cancel != nil && cancel() {
 			return ErrCanceled
 		}
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			return ErrTimeout
+		}
+		if n == 0 {
+			runtime.Gosched()
 		}
 	}
 	return nil
@@ -370,6 +374,7 @@ func decodeUntil(sd io.ReadWriter, deadline time.Time, rx *rxBuf, cancel func() 
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			return packet{}, ErrTimeout
 		}
+		runtime.Gosched()
 	}
 
 	if err := readFull(sd, rx.hdr[:], deadline, cancel); err != nil {
