@@ -593,9 +593,9 @@ func (e *Engine) cancelReceive(sd io.ReadWriter) error {
 
 // initParams builds the Send-Init data field. It uses no 8-bit prefixing or repeat counts.
 func (e *Engine) initParams() []byte {
-	secs := byte(e.Timeout / time.Second)
-	if secs > 90 {
-		secs = 90
+	var secs byte
+	if e.Timeout > 0 {
+		secs = byte(min(e.Timeout/time.Second, 90))
 	}
 	e.sinit = [9]byte{
 		charOffset + maxDataLen + 3, charOffset + secs, charOffset, '@',

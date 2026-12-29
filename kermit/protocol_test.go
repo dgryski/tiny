@@ -808,3 +808,13 @@ func TestCancelWithoutReplySendsErrorTwice(t *testing.T) {
 		t.Fatalf("packets %v, want S F E E with consecutive error numbers", got)
 	}
 }
+
+func TestInitParamsClampsLargeTimeout(t *testing.T) {
+	e := kermit.NewEngine(nil, nil)
+	e.Timeout = 300 * time.Second
+	out, _ := receive(t, e, frame(t, 0, 'S', ""))
+	data := initData(t, out)
+	if len(data) < 2 || data[1] != 32+90 {
+		t.Fatalf("TIMO byte = %d, want %d", data[1], 32+90)
+	}
+}
